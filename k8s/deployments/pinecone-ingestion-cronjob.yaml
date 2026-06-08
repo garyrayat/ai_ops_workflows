@@ -1,0 +1,142 @@
+# =============================================================================
+# Pinecone Ingestion CronJob
+# Runs nightly at 02:00 UTC to re-index runbooks and PagerDuty incidents.
+# Keeps the vector store fresh — incidents from yesterday are available
+# for retrieval today.
+#
+# On first run (or after index wipe): triggers a full re-ingestion of all 90
+# days of PagerDuty history and all runbooks in the runbooks/ repo.
+# =============================================================================
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pinecone-ingestion
+  namespace: aiops
+  labels:
+    app: pinecone-ingestion
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  schedule: "0 2 * * *"      # 02:00 UTC nightly
+  concurrencyPolicy: Forbid   # skip if previous run still going (large corpus)
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: oomkilled-rca-agent   # reuse — has secretAccessor role
+          restartPolicy: OnFailure
+
+          containers:
+            - name: ingestion
+              image: gcr.io/thd-platform-prod/aiops-ingestion:latest
+              command: ["python", "-m", "rag.ingestion.ingest_runbooks"]
+
+              env:
+                - name: PINECONE_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: pinecone-api-key
+                      key: api-key
+                - name: OPENAI_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: openai-api-key
+                      key: api-key
+                - name: PAGERDUTY_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: pagerduty-api-key
+                      key: api-key
+                - name: PINECONE_INDEX
+                  value: "aiops-rca-knowledge"
+                - name: RUNBOOKS_DIR
+                  value: "/app/runbooks"
+                - name: LANGCHAIN_TRACING_V2
+                  value: "true"
+                - name: LANGCHAIN_PROJECT
+                  value: "aiops-ingestion"
+                - name: LANGCHAIN_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: langsmith-api-key
+                      key: api-key
+
+              resources:
+                requests:
+                  cpu: 200m
+                  memory: 512Mi
+                limits:
+                  cpu: 1000m
+                  memory: 1Gi
+
+---
+# RAGAS evaluation CronJob — runs after ingestion completes (03:00 UTC)
+# Blocks promotion to prod if regression detected (exits 1)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ragas-evaluation
+  namespace: aiops
+  labels:
+    app: ragas-evaluation
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 5
+
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: oomkilled-rca-agent
+          restartPolicy: Never
+
+          containers:
+            - name: ragas-eval
+              image: gcr.io/thd-platform-prod/aiops-ingestion:latest
+              command: ["python", "-m", "rag.evaluation.ragas_eval"]
+
+              env:
+                - name: PINECONE_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: pinecone-api-key
+                      key: api-key
+                - name: OPENAI_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: openai-api-key
+                      key: api-key
+                - name: COHERE_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: cohere-api-key
+                      key: api-key
+                - name: ANTHROPIC_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: anthropic-api-key
+                      key: api-key
+                - name: LANGCHAIN_TRACING_V2
+                  value: "true"
+                - name: LANGCHAIN_PROJECT
+                  value: "aiops-rag-evaluation"
+                - name: LANGCHAIN_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: langsmith-api-key
+                      key: api-key
+
+              resources:
+                requests:
+                  cpu: 500m
+                  memory: 1Gi
+                limits:
+                  cpu: 2000m
+                  memory: 2Gi

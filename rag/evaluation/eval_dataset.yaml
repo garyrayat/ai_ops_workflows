@@ -1,0 +1,91 @@
+# =============================================================================
+# RAG GOLDEN EVALUATION DATASET
+# Curated by the platform SRE team. Each case has:
+#   question:     what the agent would ask the retriever
+#   ground_truth: the canonical correct answer (written by an SRE)
+#   service_name: metadata filter applied during retrieval
+#   namespace:    metadata filter applied during retrieval
+#
+# Used by ragas_eval.py to measure faithfulness, relevancy, precision, recall.
+# Add new cases after every major incident that reveals a novel failure pattern.
+# =============================================================================
+
+eval_cases:
+
+  - id: "eval_001"
+    question: "cart-service OOMKilled exit code 137, memory limit 256Mi, what is the root cause and fix?"
+    service_name: "cart-service"
+    namespace: "webapp"
+    ground_truth: >
+      The root cause is a memory limit (256Mi) that is lower than the service's
+      actual working set under peak load. The cart-service allocates up to 512Mi
+      during Black Friday traffic spikes. The immediate fix is to increase the
+      memory limit to 512Mi and request to 256Mi. The permanent fix is to configure
+      Vertical Pod Autoscaler (VPA) in recommendation mode to continuously right-size
+      limits based on observed usage, and add a Cloud Monitoring alert when memory
+      usage exceeds 85% of the limit.
+
+  - id: "eval_002"
+    question: "checkout-service CrashLoopBackOff after deployment, JVM OutOfMemoryError GC overhead limit exceeded"
+    service_name: "checkout-service"
+    namespace: "checkout"
+    ground_truth: >
+      GC overhead limit exceeded means the JVM is spending > 98% of CPU time on
+      garbage collection and recovering < 2% of heap. This indicates heap exhaustion,
+      not a limit misconfiguration. Root cause is a memory leak introduced in the
+      recent deployment — objects are being promoted to old generation faster than
+      GC can collect them. Immediate fix: rollback the deployment. Permanent fix:
+      heap dump analysis with Eclipse MAT to identify the leak, add -Xmx increase
+      as a temporary buffer, and enable -XX:+HeapDumpOnOutOfMemoryError for future
+      incidents.
+
+  - id: "eval_003"
+    question: "node gke-prod-pool-abc123 MemoryPressure true, multiple pods evicted from webapp namespace"
+    service_name: null
+    namespace: "webapp"
+    ground_truth: >
+      Node-level MemoryPressure means the kubelet is evicting pods to reclaim memory
+      — this is not a container limit issue. Root cause is node memory saturation:
+      too many pods scheduled on this node with requests that sum to > 85% of node
+      allocatable memory. Immediate fix: cordon the node (kubectl cordon), drain it
+      (kubectl drain --ignore-daemonsets), and allow rescheduling to other nodes.
+      Permanent fix: review PodDisruptionBudgets, add a second node pool with higher
+      memory instances (e2-highmem-4), and implement pod topology spread constraints
+      to prevent pile-on scheduling.
+
+  - id: "eval_004"
+    question: "product-service OOMKilled, JVM metaspace OutOfMemoryError Metaspace"
+    service_name: "product-service"
+    namespace: "webapp"
+    ground_truth: >
+      Metaspace OutOfMemoryError is caused by JVM class metadata exceeding the
+      MaxMetaspaceSize limit (default: unlimited but bounded by native memory).
+      Common causes: classloader leak (dynamic proxy generation not being GC'd),
+      excessive use of reflection, or Spring Boot devtools in production.
+      Immediate fix: add -XX:MaxMetaspaceSize=256m to JVM args and restart.
+      Permanent fix: generate a heap dump, analyze classloader histogram with
+      jmap -clstat, look for duplicate class definitions from multiple classloaders.
+      Remove Spring devtools from production image layers.
+
+  - id: "eval_005"
+    question: "search-service pod restarting every 5 minutes, memory usage flat at 180Mi limit 200Mi, no OOM in logs"
+    service_name: "search-service"
+    namespace: "search"
+    ground_truth: >
+      Memory flat near limit with no OOM in logs suggests the container is being
+      killed by the cgroup OOM killer before the JVM can log the error — exit code
+      137 confirms kernel SIGKILL. The working set (180Mi) is within 10% of the
+      limit (200Mi), meaning any GC pause or traffic spike tips it over.
+      Immediate fix: increase limit to 256Mi (30% headroom). Permanent fix:
+      configure VPA with minAllowed.memory=200Mi and maxAllowed.memory=512Mi
+      so limits auto-adjust to observed usage. Add a Cloud Monitoring alert when
+      container_memory_used_bytes / memory_limit_bytes > 0.85.
+
+# Baseline scores recorded after initial ingestion (2026-06-08)
+# These are the targets ragas_eval.py compares against.
+baseline_scores:
+  faithfulness:       0.91
+  answer_relevancy:   0.88
+  context_precision:  0.84
+  context_recall:     0.79
+  answer_correctness: 0.83

@@ -1,9 +1,17 @@
 """
 OOMKilled RCA Agent — Home Depot Platform SRE
 =============================================
-LangGraph-based agent. Previous version used raw Anthropic SDK with a manual
-while loop — this version uses LangGraph's StateGraph which is the production
-pattern for tool-calling agents in enterprise systems.
+LangGraph-based agent with RAG (Pinecone + Cohere rerank) and Guardrails AI.
+
+Full pipeline:
+  PagerDuty webhook
+    → InputGuard (schema validation, PII check, NeMo jailbreak detection)
+    → LangGraph StateGraph
+        [agent node]  Claude decides tools to call
+        [tools node]  ToolNode executes: RAG retriever + live MCP calls
+        ...loops until end_turn
+    → OutputGuard (RCA schema validation, no destructive commands, confidence gate)
+    → PagerDuty note posted (or L2 escalation if any guard fails)
 
 What changed and why:
   Raw SDK                          LangGraph
@@ -31,7 +39,7 @@ Set LANGCHAIN_TRACING_V2=true and LANGCHAIN_API_KEY in the pod env.
 import json
 import os
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Optional
 
 import httpx
 import yaml
@@ -45,6 +53,9 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
+
+from rag.retrieval.retriever import RCARetriever, build_retriever_tool
+from rag.guardrails.guardrails_config import InputGuard, OutputGuard, ConversationGuard
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -117,6 +128,12 @@ def _call_mcp_http(server_url: str, tool_name: str, tool_input: dict) -> dict:
 # In the raw SDK version, tools were plain dicts passed in tools=[...].
 # Here they are typed, validated, and auto-documented.
 
+_retriever   = RCARetriever()
+_input_guard  = InputGuard()
+_output_guard = OutputGuard()
+_conv_guard   = ConversationGuard()
+
+
 def build_tools() -> list[StructuredTool]:
     with open(SKILLS_FILE) as f:
         skills_config = yaml.safe_load(f)
@@ -170,6 +187,11 @@ def build_tools() -> list[StructuredTool]:
                 args_schema = args_schema,
             )
         )
+
+    # RAG retriever tool — searches Pinecone for similar past incidents + runbooks.
+    # Claude calls this FIRST before any kubectl/metrics tool to check if this
+    # pattern was seen before. Hybrid search (dense + sparse) + Cohere rerank.
+    tools.append(build_retriever_tool(_retriever))
 
     return tools
 
@@ -274,15 +296,28 @@ def handle_pagerduty_webhook(event: dict) -> dict:
             "exit_code":    details.get("exit_code", "137"),
         }
 
+        # ── Input guardrails ──────────────────────────────────────────────────
+        is_valid, error = _input_guard.validate(alert)
+        if not is_valid:
+            print(f"[InputGuard] BLOCKED — {error}")
+            return {"status": "blocked_by_input_guard", "incident_id": incident_id, "reason": error}
+
+        is_safe, block_reason = _conv_guard.check_input(title)
+        if not is_safe:
+            print(f"[ConversationGuard] BLOCKED — {block_reason}")
+            return {"status": "blocked_by_nemo_rails", "incident_id": incident_id, "reason": block_reason}
+
         initial_message = HumanMessage(content=f"""
 PagerDuty incident {incident_id} fired: {title}
 
 Alert context:
 {json.dumps(alert, indent=2)}
 
-Investigate this OOMKilled event. Start with pod status in namespace '{alert['namespace']}',
-gather memory metrics, logs, and traces, determine root cause, then post your RCA
-and runbook to the PagerDuty incident.
+Start by calling search_past_incidents to check if this pattern was seen before.
+Then investigate the live pod state, memory metrics, logs, and traces.
+When you have determined the root cause, output a JSON block with keys:
+root_cause, confidence, evidence (list), immediate_fix, permanent_fix,
+is_recurring, is_regression. Then post the full RCA to PagerDuty.
 """)
 
         # MemorySaver: each incident gets its own thread so parallel incidents
@@ -306,12 +341,24 @@ and runbook to the PagerDuty incident.
             final_state = step
 
         last_message = final_state["messages"][-1] if final_state else None
-        rca_text     = last_message.content if last_message else "No RCA generated."
+        rca_text     = last_message.content if last_message else ""
+
+        # ── Output guardrails ─────────────────────────────────────────────────
+        is_valid, validated_rca, error = _output_guard.validate(rca_text)
+        if not is_valid:
+            print(f"[OutputGuard] FAILED — {error} — escalating to L2")
+            return {
+                "status":      "escalated",
+                "incident_id": incident_id,
+                "reason":      error,
+                "raw_rca":     rca_text,
+            }
 
         return {
             "status":      "complete",
             "incident_id": incident_id,
             "rca_summary": rca_text,
+            "confidence":  validated_rca.confidence if validated_rca else None,
         }
 
     return {"status": "no_matching_incidents"}
