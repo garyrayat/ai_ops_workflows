@@ -1,0 +1,65 @@
+# =============================================================================
+# GCP Cloud Trace MCP Server
+# Serves: get_traces_at_oom_time, get_trace_detail
+#
+# Auth: Workload Identity — same GCP SA as monitoring server (thd-aiops-k8s-mcp)
+# has roles/cloudtrace.user which covers trace list + get.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gcp-trace-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-trace-mcp-server
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gcp-trace-mcp-server
+  template:
+    metadata:
+      labels:
+        app: gcp-trace-mcp-server
+    spec:
+      serviceAccountName: gcp-trace-mcp-server
+
+      containers:
+        - name: gcp-trace-mcp-server
+          image: ghcr.io/googleapis/gcp-mcp-server:latest
+          ports:
+            - name: mcp-http
+              containerPort: 8080
+          env:
+            - name: MCP_TRANSPORT
+              value: "http"
+            - name: MCP_PORT
+              value: "8080"
+            - name: GCP_SERVICE
+              value: "trace"
+            - name: GCP_PROJECT_ID
+              value: "thd-platform-prod"
+            - name: TRACE_DEFAULT_LOOKBACK_MINUTES
+              value: "60"
+            - name: LOG_LEVEL
+              value: "warn"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10

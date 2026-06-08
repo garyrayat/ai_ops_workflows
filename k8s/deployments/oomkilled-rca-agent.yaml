@@ -1,0 +1,94 @@
+# =============================================================================
+# OOMKilled RCA Agent
+# The Claude-powered agent that calls all MCP servers over HTTP.
+#
+# Triggered by: PagerDuty webhook → Cloud Run / this Deployment (always-on mode)
+# The agent listens on :8080 for incoming webhook POST requests from PagerDuty.
+#
+# MCP server URLs come from ConfigMap (see configmaps/mcp-endpoints.yaml).
+# The agent resolves them via in-cluster DNS:
+#   kubernetes-mcp-server.aiops.svc.cluster.local:8080
+#   gcp-monitoring-mcp-server.aiops.svc.cluster.local:8080
+#   ...etc
+#
+# Anthropic API key: K8s Secret from GCP Secret Manager via ESO.
+# GCP credentials: Workload Identity (no key file).
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oomkilled-rca-agent
+  namespace: aiops
+  labels:
+    app: oomkilled-rca-agent
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: oomkilled-rca-agent
+  template:
+    metadata:
+      labels:
+        app: oomkilled-rca-agent
+      annotations:
+        # Prometheus scrapes agent metrics: rca_duration_seconds,
+        # rca_confidence_histogram, tool_call_count_total
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: oomkilled-rca-agent
+
+      containers:
+        - name: rca-agent
+          image: gcr.io/thd-platform-prod/oomkilled-rca-agent:latest
+          ports:
+            - name: webhook
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          env:
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: anthropic-api-key
+                  key: api-key
+            - name: CLAUDE_MODEL
+              value: "claude-sonnet-4-6"
+            - name: MCP_CONFIG_PATH
+              value: "/etc/aiops/mcp-endpoints.json"
+            - name: SKILLS_PATH
+              value: "/etc/aiops/oomkilled_rca_skills.yaml"
+            - name: LOG_LEVEL
+              value: "info"
+            - name: LOG_FORMAT
+              value: "json"
+          volumeMounts:
+            - name: mcp-config
+              mountPath: /etc/aiops
+              readOnly: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+      volumes:
+        - name: mcp-config
+          configMap:
+            name: mcp-endpoints

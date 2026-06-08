@@ -1,4 +1,6 @@
 {
+  "_comment": "LOCAL DEV CONFIG — spawns MCP servers as child processes via npx/uvx. Production GKE deployment uses HTTP transport to in-cluster ClusterIP services. See k8s/configmaps/mcp-endpoints.yaml for the enterprise version.",
+
   "mcpServers": {
 
     "kubernetes": {

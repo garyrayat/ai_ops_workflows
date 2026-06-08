@@ -1,0 +1,71 @@
+# =============================================================================
+# GCP Cloud Monitoring MCP Server
+# Serves: get_memory_usage_timeseries, get_oom_event_history,
+#         get_node_memory_saturation, get_jvm_heap_metrics
+#
+# Auth: Workload Identity — the pod's SA is annotated with the GCP SA that has
+# roles/monitoring.viewer. GKE metadata server issues a GCP access token to
+# the pod automatically. No key files mounted, no env var credentials.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gcp-monitoring-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-monitoring-mcp-server
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gcp-monitoring-mcp-server
+  template:
+    metadata:
+      labels:
+        app: gcp-monitoring-mcp-server
+    spec:
+      serviceAccountName: gcp-monitoring-mcp-server
+
+      containers:
+        - name: gcp-monitoring-mcp-server
+          image: ghcr.io/googleapis/gcp-mcp-server:latest
+          ports:
+            - name: mcp-http
+              containerPort: 8080
+          env:
+            - name: MCP_TRANSPORT
+              value: "http"
+            - name: MCP_PORT
+              value: "8080"
+            - name: GCP_SERVICE
+              value: "monitoring"
+            - name: GCP_PROJECT_ID
+              value: "thd-platform-prod"
+            - name: GCP_REGION
+              value: "us-central1"
+            # No GOOGLE_APPLICATION_CREDENTIALS — Workload Identity provides
+            # ADC (Application Default Credentials) automatically via metadata server
+            - name: MONITORING_DEFAULT_WINDOW_MINUTES
+              value: "60"
+            - name: LOG_LEVEL
+              value: "warn"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10

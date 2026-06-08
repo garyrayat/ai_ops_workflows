@@ -1,0 +1,116 @@
+# =============================================================================
+# CLUSTERIP SERVICES — one per MCP server + agent webhook
+#
+# All services are ClusterIP — internal only, not reachable from outside the cluster.
+# The agent resolves each MCP server by DNS:
+#   kubernetes-mcp-server.aiops.svc.cluster.local:8080
+#
+# The agent itself gets a ClusterIP service so the PagerDuty webhook
+# (coming in via the Ingress / Cloud Load Balancer) can reach it.
+# =============================================================================
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-mcp-server
+  namespace: aiops
+  labels:
+    app: kubernetes-mcp-server
+spec:
+  selector:
+    app: kubernetes-mcp-server
+  type: ClusterIP
+  ports:
+    - name: mcp-http
+      port: 8080
+      targetPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gcp-monitoring-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-monitoring-mcp-server
+spec:
+  selector:
+    app: gcp-monitoring-mcp-server
+  type: ClusterIP
+  ports:
+    - name: mcp-http
+      port: 8080
+      targetPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gcp-trace-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-trace-mcp-server
+spec:
+  selector:
+    app: gcp-trace-mcp-server
+  type: ClusterIP
+  ports:
+    - name: mcp-http
+      port: 8080
+      targetPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gcp-logging-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-logging-mcp-server
+spec:
+  selector:
+    app: gcp-logging-mcp-server
+  type: ClusterIP
+  ports:
+    - name: mcp-http
+      port: 8080
+      targetPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pagerduty-mcp-server
+  namespace: aiops
+  labels:
+    app: pagerduty-mcp-server
+spec:
+  selector:
+    app: pagerduty-mcp-server
+  type: ClusterIP
+  ports:
+    - name: mcp-http
+      port: 8080
+      targetPort: 8080
+
+---
+# Agent webhook service — PagerDuty posts to this via the cluster Ingress
+apiVersion: v1
+kind: Service
+metadata:
+  name: oomkilled-rca-agent
+  namespace: aiops
+  labels:
+    app: oomkilled-rca-agent
+spec:
+  selector:
+    app: oomkilled-rca-agent
+  type: ClusterIP
+  ports:
+    - name: webhook
+      port: 8080
+      targetPort: 8080
+    - name: metrics
+      port: 9090
+      targetPort: 9090

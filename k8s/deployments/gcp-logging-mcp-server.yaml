@@ -1,0 +1,64 @@
+# =============================================================================
+# GCP Cloud Logging MCP Server
+# Serves: get_structured_logs, get_gc_logs
+#
+# Auth: Workload Identity — thd-aiops-k8s-mcp GCP SA has roles/logging.viewer.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gcp-logging-mcp-server
+  namespace: aiops
+  labels:
+    app: gcp-logging-mcp-server
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gcp-logging-mcp-server
+  template:
+    metadata:
+      labels:
+        app: gcp-logging-mcp-server
+    spec:
+      serviceAccountName: gcp-logging-mcp-server
+
+      containers:
+        - name: gcp-logging-mcp-server
+          image: ghcr.io/googleapis/gcp-mcp-server:latest
+          ports:
+            - name: mcp-http
+              containerPort: 8080
+          env:
+            - name: MCP_TRANSPORT
+              value: "http"
+            - name: MCP_PORT
+              value: "8080"
+            - name: GCP_SERVICE
+              value: "logging"
+            - name: GCP_PROJECT_ID
+              value: "thd-platform-prod"
+            - name: LOGGING_DEFAULT_LINES
+              value: "200"
+            - name: LOG_LEVEL
+              value: "warn"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10

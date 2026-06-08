@@ -1,0 +1,58 @@
+# =============================================================================
+# MCP ENDPOINTS CONFIGMAP
+# This is the enterprise equivalent of the local mcp-config.json.
+# Instead of "command"/"args" spawning local processes, every entry is an
+# HTTP URL pointing to a ClusterIP service in the aiops namespace.
+#
+# The agent loads this at startup. When Claude calls a tool, the MCPDispatcher
+# resolves the tool → server mapping, looks up the URL here, and makes an
+# HTTP POST to that service's /mcp endpoint.
+#
+# DNS format: <service-name>.<namespace>.svc.cluster.local:<port>
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-endpoints
+  namespace: aiops
+  labels:
+    app.kubernetes.io/part-of: aiops-platform
+data:
+  mcp-endpoints.json: |
+    {
+      "mcpServers": {
+        "kubernetes": {
+          "type": "http",
+          "url": "http://kubernetes-mcp-server.aiops.svc.cluster.local:8080/mcp",
+          "description": "kubectl get/describe/logs across all namespaces"
+        },
+        "google-cloud-monitoring": {
+          "type": "http",
+          "url": "http://gcp-monitoring-mcp-server.aiops.svc.cluster.local:8080/mcp",
+          "description": "Cloud Monitoring MQL queries — memory, CPU, OOM event timeseries"
+        },
+        "google-cloud-trace": {
+          "type": "http",
+          "url": "http://gcp-trace-mcp-server.aiops.svc.cluster.local:8080/mcp",
+          "description": "Cloud Trace — list and get distributed traces by service and time window"
+        },
+        "google-cloud-logging": {
+          "type": "http",
+          "url": "http://gcp-logging-mcp-server.aiops.svc.cluster.local:8080/mcp",
+          "description": "Cloud Logging — structured log queries with trace_id correlation"
+        },
+        "pagerduty": {
+          "type": "http",
+          "url": "http://pagerduty-mcp-server.aiops.svc.cluster.local:8080/mcp",
+          "description": "PagerDuty — get incident, add notes, resolve or escalate"
+        },
+        "github": {
+          "type": "http",
+          "url": "https://api.githubcopilot.com/mcp/",
+          "description": "GitHub — create runbook issues in homedepot-platform/runbooks repo",
+          "headers": {
+            "Authorization": "Bearer ${GITHUB_TOKEN}"
+          }
+        }
+      }
+    }

@@ -1,0 +1,70 @@
+# =============================================================================
+# PagerDuty MCP Server
+# Serves: get_incident_details, get_recent_incidents,
+#         post_rca_to_incident, resolve_or_escalate_incident
+#
+# Auth: PagerDuty API key from K8s Secret (populated by External Secrets
+# Operator from GCP Secret Manager — see secrets/external-secrets.yaml).
+# The secret is mounted as an env var, never baked into the image.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pagerduty-mcp-server
+  namespace: aiops
+  labels:
+    app: pagerduty-mcp-server
+    app.kubernetes.io/part-of: aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: pagerduty-mcp-server
+  template:
+    metadata:
+      labels:
+        app: pagerduty-mcp-server
+    spec:
+      serviceAccountName: pagerduty-mcp-server
+
+      containers:
+        - name: pagerduty-mcp-server
+          image: ghcr.io/pagerduty/mcp-server:latest
+          ports:
+            - name: mcp-http
+              containerPort: 8080
+          env:
+            - name: MCP_TRANSPORT
+              value: "http"
+            - name: MCP_PORT
+              value: "8080"
+            - name: PAGERDUTY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pagerduty-api-key       # created by ExternalSecret
+                  key: api-key
+            - name: PAGERDUTY_FROM_EMAIL
+              value: "sre-automation@homedepot.com"
+            - name: DEFAULT_ESCALATION_POLICY
+              value: "P3WEBAPP"
+            - name: LOG_LEVEL
+              value: "warn"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
