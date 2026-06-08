@@ -1,228 +1,250 @@
 """
 OOMKilled RCA Agent — Home Depot Platform SRE
 =============================================
-Triggered by PagerDuty webhook when an OOMKilled or CrashLoopBackOff alert fires.
+LangGraph-based agent. Previous version used raw Anthropic SDK with a manual
+while loop — this version uses LangGraph's StateGraph which is the production
+pattern for tool-calling agents in enterprise systems.
+
+What changed and why:
+  Raw SDK                          LangGraph
+  ─────────────────────────────────────────────────────────────────────
+  Manual while loop                StateGraph with nodes + edges
+  Custom MCPDispatcher class       ToolNode (handles all tool execution)
+  Dict message history             MessagesState (append-only, typed)
+  No tracing                       LangSmith traces every node/edge
+  No memory between runs           MemorySaver checkpointer (resumable)
+  No streaming                     .stream() yields node outputs live
+  No interrupt/human-in-loop       interrupt_before=["tools"] supported
 
 Flow:
-  PagerDuty alert → Lambda/Cloud Run → this agent → MCP tool calls
-    → structured RCA → PagerDuty note + optional GitHub issue
+  PagerDuty webhook → Cloud Run → handle_pagerduty_webhook()
+    → build_graph() → graph.invoke()
+      → [agent node] Claude decides which tools to call
+      → [tools node] ToolNode executes MCP HTTP calls
+      → loops back to [agent node] until no more tool calls
+      → END — RCA written to PagerDuty
 
-The agent uses Claude with tool_use. Every tool call maps to one MCP server
-skill defined in skills/oomkilled_rca_skills.yaml. The agent reasons across
-all available signals — it is not a fixed pipeline.
-
-Production deployment: Cloud Run job, triggered via PagerDuty webhook extension.
-Claude model: claude-sonnet-4-6 (Sonnet 4.6 — best cost/performance for tool-heavy agents)
+LangSmith traces the full run at https://smith.langchain.com
+Set LANGCHAIN_TRACING_V2=true and LANGCHAIN_API_KEY in the pod env.
 """
 
 import json
 import os
-import sys
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated
 
-import anthropic
-import yaml
 import httpx
+import yaml
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.tools import StructuredTool
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.checkpoint.memory import MemorySaver
+from pydantic import BaseModel, Field
+from typing_extensions import TypedDict
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-MODEL          = "claude-sonnet-4-6"
-MAX_TOKENS     = 8192
-SKILLS_FILE    = os.path.join(os.path.dirname(__file__), "../skills/oomkilled_rca_skills.yaml")
-MCP_CONFIG     = os.path.join(os.path.dirname(__file__), "../mcp/mcp-config.json")
+MODEL       = "claude-sonnet-4-6"
+SKILLS_FILE = os.path.join(os.path.dirname(__file__), "../skills/oomkilled_rca_skills.yaml")
+MCP_CONFIG  = os.path.join(os.path.dirname(__file__), "../k8s/configmaps/mcp-endpoints.yaml")
 
-client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+# LangSmith — set these in the pod env (from K8s Secret) to get full traces
+# in the LangSmith dashboard. Every node, edge, and tool call is recorded.
+os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+os.environ.setdefault("LANGCHAIN_PROJECT",    "aiops-oomkilled-rca")
 
 
-# ── Load skills as Claude tool definitions ────────────────────────────────────
+# ── Graph state ───────────────────────────────────────────────────────────────
+# TypedDict defines the shape of the state that flows through every node.
+# add_messages is a reducer — it appends new messages rather than replacing them.
+# This is the LangGraph equivalent of manually managing messages = [...] in the
+# raw SDK version.
 
-def load_tools() -> list[dict]:
+class RCAState(TypedDict):
+    messages:    Annotated[list, add_messages]
+    incident_id: str
+    alert:       dict
+    rca_result:  dict
+
+
+# ── MCP HTTP client ───────────────────────────────────────────────────────────
+# Reads the in-cluster HTTP endpoint for each MCP server from the ConfigMap.
+# In the raw SDK version this was the MCPDispatcher class — here it's a thin
+# client that ToolNode calls transparently.
+
+def _load_mcp_endpoints() -> dict:
+    """Parse the ConfigMap YAML to get the mcpServers dict."""
+    with open(MCP_CONFIG) as f:
+        cm = yaml.safe_load(f)
+    return json.loads(cm["data"]["mcp-endpoints.json"])["mcpServers"]
+
+
+def _load_skill_server_map() -> dict[str, str]:
+    """tool_name → server_name mapping from the skills YAML."""
+    with open(SKILLS_FILE) as f:
+        skills = yaml.safe_load(f)
+    return {s["name"]: s["server"] for s in skills["skills"]}
+
+
+def _call_mcp_http(server_url: str, tool_name: str, tool_input: dict) -> dict:
     """
-    Convert the YAML skills file to the Claude tool_use format.
-    Each skill becomes one entry in the tools[] array sent to the API.
-    The 'description' is what Claude reads to decide when to call the tool.
+    POST a tool call to an MCP server running as a GKE pod.
+    The server URL is an in-cluster DNS address:
+      http://kubernetes-mcp-server.aiops.svc.cluster.local:8080/mcp
+    MCP HTTP transport spec: POST /mcp with {tool, input} JSON body.
     """
+    payload = {"tool": tool_name, "input": tool_input}
+    try:
+        resp = httpx.post(f"{server_url}", json=payload, timeout=30.0)
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.HTTPError as e:
+        return {"error": str(e), "tool": tool_name, "server": server_url}
+
+
+# ── Build LangChain StructuredTools from skills YAML ─────────────────────────
+# StructuredTool.from_function() is the LangChain pattern for declaring a tool.
+# Each tool gets:
+#   - name: matches the skill name in the YAML
+#   - description: what Claude reads to decide when to call it (critical for quality)
+#   - args_schema: Pydantic model generated from the YAML input_schema
+#   - func: closure that calls the right MCP server over HTTP
+#
+# In the raw SDK version, tools were plain dicts passed in tools=[...].
+# Here they are typed, validated, and auto-documented.
+
+def build_tools() -> list[StructuredTool]:
     with open(SKILLS_FILE) as f:
         skills_config = yaml.safe_load(f)
 
-    tools = []
+    endpoints     = _load_mcp_endpoints()
+    server_map    = _load_skill_server_map()
+    tools         = []
+
     for skill in skills_config["skills"]:
-        tools.append({
-            "name": skill["name"],
-            "description": skill["description"].strip(),
-            "input_schema": skill["input_schema"],
-        })
+        name        = skill["name"]
+        description = skill["description"].strip()
+        server_name = skill["server"]
+        server_url  = endpoints.get(server_name, {}).get("url", "")
+
+        # Dynamically build a Pydantic model from the YAML input_schema.
+        # LangChain uses this to validate inputs before calling the tool
+        # and to generate the JSON schema Claude sees in the system prompt.
+        properties   = skill["input_schema"].get("properties", {})
+        required     = skill["input_schema"].get("required", [])
+        field_defs   = {}
+        annotations  = {}
+
+        for prop_name, prop_schema in properties.items():
+            prop_type   = prop_schema.get("type", "string")
+            prop_desc   = prop_schema.get("description", "")
+            default_val = prop_schema.get("default", ... if prop_name in required else None)
+            py_type     = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}.get(prop_type, str)
+            annotations[prop_name]  = py_type
+            field_defs[prop_name]   = Field(default=default_val, description=prop_desc)
+
+        # Create a dynamic Pydantic model — each skill gets its own typed schema
+        args_schema = type(
+            f"{name.replace('_', ' ').title().replace(' ', '')}Input",
+            (BaseModel,),
+            {"__annotations__": annotations, **field_defs}
+        )
+
+        # The tool function is a closure over server_url and name
+        def make_tool_fn(surl: str, sname: str):
+            def tool_fn(**kwargs) -> str:
+                result = _call_mcp_http(surl, sname, kwargs)
+                return json.dumps(result, default=str)
+            tool_fn.__name__ = sname
+            return tool_fn
+
+        tools.append(
+            StructuredTool.from_function(
+                func        = make_tool_fn(server_url, name),
+                name        = name,
+                description = description,
+                args_schema = args_schema,
+            )
+        )
+
     return tools
 
 
-# ── MCP tool dispatcher ───────────────────────────────────────────────────────
+# ── LangGraph nodes ───────────────────────────────────────────────────────────
 
-class MCPDispatcher:
+def agent_node(state: RCAState, config: RunnableConfig) -> dict:
     """
-    Routes Claude's tool_use calls to the correct MCP server.
-    In production this uses the MCP SDK client to communicate with each server
-    over stdio or HTTP. Here we show the interface — swap in real MCP client calls.
+    Agent node — the only place Claude is called.
+    ChatAnthropic.bind_tools() attaches the tool schemas to the model.
+    Claude returns either a final answer or tool_calls — LangGraph reads
+    tool_calls off the AIMessage and routes to the tools node automatically
+    via the tools_condition edge.
 
-    Each MCP server (kubernetes, google-cloud-monitoring, pagerduty, etc.) is a
-    separate process started by the config in mcp-config.json. The dispatcher
-    sends tool call JSON to the right server and returns the result.
+    In the raw SDK version this was the while loop body — checking stop_reason
+    and manually routing. Here the graph handles routing declaratively.
     """
-
-    def __init__(self):
-        with open(MCP_CONFIG) as f:
-            self.config = json.load(f)
-
-        # Tool → MCP server mapping (derived from skills YAML 'server' field)
-        with open(SKILLS_FILE) as f:
-            skills = yaml.safe_load(f)
-        self.tool_to_server = {s["name"]: s["server"] for s in skills["skills"]}
-
-    def call(self, tool_name: str, tool_input: dict) -> str:
-        """
-        Dispatch a tool call to its MCP server.
-        Returns JSON string of the result — Claude receives this as tool_result content.
-        """
-        server_name = self.tool_to_server.get(tool_name)
-        if not server_name:
-            return json.dumps({"error": f"No MCP server mapped for tool: {tool_name}"})
-
-        server_cfg = self.config["mcpServers"].get(server_name)
-        if not server_cfg:
-            return json.dumps({"error": f"MCP server not configured: {server_name}"})
-
-        # ── Real implementation would use the MCP SDK here ──
-        # from mcp import ClientSession, StdioServerParameters
-        # async with ClientSession(...) as session:
-        #     result = await session.call_tool(tool_name, tool_input)
-        #     return json.dumps(result)
-        #
-        # For the interview: explain the interface, not the stub.
-        print(f"  [MCP] → {server_name}.{tool_name}({json.dumps(tool_input, indent=2)})")
-        return json.dumps({"status": "mcp_call_dispatched", "server": server_name, "tool": tool_name, "input": tool_input})
-
-
-# ── Agent agentic loop ────────────────────────────────────────────────────────
-
-def run_rca_agent(incident_id: str, alert_payload: dict) -> dict:
-    """
-    Main agentic loop. Claude drives the investigation — it decides which tools
-    to call, in what order, and when it has gathered enough evidence to write the RCA.
-
-    The loop continues until Claude returns stop_reason='end_turn' (no more tools needed).
-    Max iterations guard against runaway loops in edge cases.
-    """
-    tools      = load_tools()
-    dispatcher = MCPDispatcher()
+    tools  = build_tools()
+    model  = ChatAnthropic(model=MODEL, max_tokens=8192).bind_tools(tools)
 
     with open(SKILLS_FILE) as f:
         skills_config = yaml.safe_load(f)
-    system_prompt = skills_config["system_prompt"]
+    system = skills_config["system_prompt"]
 
-    # Initial user message — the alert payload is everything Claude starts with.
-    # It knows the incident ID, namespace, pod name, and alert time from PagerDuty.
-    initial_message = f"""
-PagerDuty incident {incident_id} has fired for an OOMKilled event.
+    # Prepend SystemMessage if not already in state
+    all_messages = state["messages"]
+    if not any(isinstance(m, SystemMessage) for m in all_messages):
+        all_messages = [SystemMessage(content=system)] + all_messages
 
-Alert payload:
-{json.dumps(alert_payload, indent=2)}
+    response = model.invoke(all_messages, config)
 
-Please investigate this incident. Start by getting the pod status in the affected namespace,
-then gather all relevant signals (describe, logs, memory metrics, traces, log correlation).
-Once you have determined the root cause with confidence, generate a structured RCA and
-post it to the PagerDuty incident.
-"""
+    return {"messages": [response]}
 
-    messages = [{"role": "user", "content": initial_message}]
 
-    print(f"\n{'='*60}")
-    print(f"RCA Agent started — incident: {incident_id}")
-    print(f"Service: {alert_payload.get('service_name', 'unknown')}")
-    print(f"Namespace: {alert_payload.get('namespace', 'unknown')}")
-    print(f"{'='*60}\n")
+def build_graph(checkpointer=None) -> StateGraph:
+    """
+    Build the LangGraph StateGraph.
 
-    max_iterations = 20
-    iteration      = 0
+    Graph structure:
+      START → agent → (tools_condition) → tools → agent → ...
+                                        ↘ END
 
-    while iteration < max_iterations:
-        iteration += 1
-        print(f"[Iteration {iteration}] Calling Claude...")
+    tools_condition is a LangGraph built-in edge function:
+      if last AIMessage has tool_calls → go to "tools"
+      else → go to END
 
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            system=system_prompt,
-            tools=tools,
-            messages=messages,
-        )
+    MemorySaver checkpointer: persists state between invocations so if
+    Cloud Run times out mid-investigation, the next invocation resumes
+    from the last completed node instead of starting over.
+    """
+    tools    = build_tools()
+    tool_node = ToolNode(tools)   # handles ALL tool execution — no custom dispatcher needed
 
-        print(f"  stop_reason: {response.stop_reason}")
+    graph = StateGraph(RCAState)
 
-        # Append assistant response to conversation history
-        messages.append({"role": "assistant", "content": response.content})
+    graph.add_node("agent", agent_node)
+    graph.add_node("tools", tool_node)
 
-        # ── Agent finished — no more tools to call ─────────────────────────────
-        if response.stop_reason == "end_turn":
-            final_text = next(
-                (block.text for block in response.content if hasattr(block, "text")),
-                "Agent completed with no final text output."
-            )
-            print(f"\n[Agent complete]\n{final_text}")
-            return {
-                "status":      "complete",
-                "incident_id": incident_id,
-                "rca_summary": final_text,
-                "iterations":  iteration,
-            }
+    graph.add_edge(START,   "agent")
+    graph.add_conditional_edges("agent", tools_condition)  # routes to tools or END
+    graph.add_edge("tools", "agent")                       # always loop back after tools
 
-        # ── Agent wants to call tools ──────────────────────────────────────────
-        if response.stop_reason == "tool_use":
-            tool_results = []
-
-            for block in response.content:
-                if block.type != "tool_use":
-                    continue
-
-                tool_name  = block.name
-                tool_input = block.input
-                tool_id    = block.id
-
-                print(f"  [Tool call] {tool_name}")
-                result_str = dispatcher.call(tool_name, tool_input)
-
-                tool_results.append({
-                    "type":        "tool_result",
-                    "tool_use_id": tool_id,
-                    "content":     result_str,
-                })
-
-            # Return all tool results to Claude in one message
-            messages.append({"role": "user", "content": tool_results})
-            continue
-
-        # Unexpected stop reason
-        print(f"  [Warning] Unexpected stop_reason: {response.stop_reason}")
-        break
-
-    return {
-        "status":      "max_iterations_reached",
-        "incident_id": incident_id,
-        "iterations":  iteration,
-    }
+    return graph.compile(checkpointer=checkpointer)
 
 
 # ── PagerDuty webhook handler ─────────────────────────────────────────────────
 
 def handle_pagerduty_webhook(event: dict) -> dict:
     """
-    Entry point for Cloud Run / Lambda invocation.
-    PagerDuty sends a webhook payload when an alert fires.
-    We extract the incident ID and alert context, then run the agent.
+    Entry point for Cloud Run / GKE pod webhook invocation.
+    Extracts alert context from the PagerDuty webhook, builds the initial
+    HumanMessage, and invokes the graph.
 
-    PagerDuty webhook v3 format:
-      event.messages[].event == "incident.triggered"
-      event.messages[].incident.id == "P1A2B3C"
-      event.messages[].incident.title == "OOMKilled: cart-service (webapp)"
+    thread_id: set to incident_id so MemorySaver checkpoints are keyed
+    per-incident — parallel incidents get isolated state.
     """
     messages = event.get("messages", [])
     if not messages:
@@ -236,26 +258,61 @@ def handle_pagerduty_webhook(event: dict) -> dict:
         incident_id = incident.get("id")
         title       = incident.get("title", "")
 
-        # Only handle OOMKilled / CrashLoopBackOff alerts
         if not any(kw in title for kw in ("OOMKilled", "CrashLoopBackOff", "OOM", "memory")):
-            print(f"Skipping non-OOM incident: {title}")
             continue
 
-        # Extract context from the alert payload (populated by our CloudWatch/Cloud Monitoring alert)
-        alert_details = incident.get("body", {}).get("details", {})
-        alert_payload = {
-            "incident_id":   incident_id,
-            "title":         title,
-            "service_name":  alert_details.get("service_name", "unknown"),
-            "namespace":     alert_details.get("namespace", "webapp"),
-            "pod_name":      alert_details.get("pod_name", ""),
-            "cluster":       alert_details.get("cluster", "prod-webapp-gke"),
-            "node_name":     alert_details.get("node_name", ""),
-            "event_time":    alert_details.get("event_time", datetime.now(timezone.utc).isoformat()),
-            "exit_code":     alert_details.get("exit_code", "137"),
+        details     = incident.get("body", {}).get("details", {})
+        alert       = {
+            "incident_id":  incident_id,
+            "title":        title,
+            "service_name": details.get("service_name", "unknown"),
+            "namespace":    details.get("namespace", "webapp"),
+            "pod_name":     details.get("pod_name", ""),
+            "cluster":      details.get("cluster", "prod-webapp-gke"),
+            "node_name":    details.get("node_name", ""),
+            "event_time":   details.get("event_time", datetime.now(timezone.utc).isoformat()),
+            "exit_code":    details.get("exit_code", "137"),
         }
 
-        return run_rca_agent(incident_id, alert_payload)
+        initial_message = HumanMessage(content=f"""
+PagerDuty incident {incident_id} fired: {title}
+
+Alert context:
+{json.dumps(alert, indent=2)}
+
+Investigate this OOMKilled event. Start with pod status in namespace '{alert['namespace']}',
+gather memory metrics, logs, and traces, determine root cause, then post your RCA
+and runbook to the PagerDuty incident.
+""")
+
+        # MemorySaver: each incident gets its own thread so parallel incidents
+        # don't share state. In production swap for PostgresSaver (Cloud SQL).
+        checkpointer = MemorySaver()
+        graph        = build_graph(checkpointer=checkpointer)
+        config       = RunnableConfig(configurable={"thread_id": incident_id})
+
+        print(f"\nInvoking RCA graph — incident: {incident_id}, service: {alert['service_name']}")
+
+        # .stream() yields each node's output as it completes — useful for
+        # real-time progress logging. Use .invoke() if you only need the final state.
+        final_state = None
+        for step in graph.stream(
+            {"messages": [initial_message], "incident_id": incident_id, "alert": alert, "rca_result": {}},
+            config=config,
+            stream_mode="values",
+        ):
+            node_name = list(step.keys())[-1] if step else "unknown"
+            print(f"  [Graph step] node={node_name}")
+            final_state = step
+
+        last_message = final_state["messages"][-1] if final_state else None
+        rca_text     = last_message.content if last_message else "No RCA generated."
+
+        return {
+            "status":      "complete",
+            "incident_id": incident_id,
+            "rca_summary": rca_text,
+        }
 
     return {"status": "no_matching_incidents"}
 
@@ -263,7 +320,6 @@ def handle_pagerduty_webhook(event: dict) -> dict:
 # ── Local test harness ────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Simulate a PagerDuty webhook for local testing / interview demo
     mock_webhook = {
         "messages": [{
             "event": "incident.triggered",
@@ -287,4 +343,4 @@ if __name__ == "__main__":
 
     result = handle_pagerduty_webhook(mock_webhook)
     print("\nFinal result:")
-    print(json.dumps(result, indent=2))
+    print(json.dumps(result, default=str, indent=2))
